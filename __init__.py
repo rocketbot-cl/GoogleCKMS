@@ -40,7 +40,12 @@ gckms_libs_path = os.path.join(google_ckms_path, "libs") #type:ignore
 if gckms_libs_path not in sys.path:
     sys.path.append(gckms_libs_path)
 
-from google.cloud import kms
+import pyparsing #type:ignore
+if not hasattr(pyparsing, "common"):
+    del sys.modules["pyparsing"]
+    sys.path.insert(0, gckms_libs_path)
+    import pyparsing #type:ignore
+    sys.path.remove(gckms_libs_path)
 
 """
 The code of each module works as a local scope. Each command that is executed resets the data.

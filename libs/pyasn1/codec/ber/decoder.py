@@ -7,7 +7,7 @@
 import io
 import os
 import sys
-
+import warnings
 
 from pyasn1 import debug
 from pyasn1 import error
@@ -17,8 +17,6 @@ from pyasn1.codec.streaming import isEndOfStream
 from pyasn1.codec.streaming import peekIntoStream
 from pyasn1.codec.streaming import readFromStream
 from pyasn1.compat import _MISSING
-from pyasn1.compat.integer import from_bytes
-from pyasn1.compat.octets import oct2int, octs2ints, ints2octs, null
 from pyasn1.error import PyAsn1Error
 from pyasn1.type import base
 from pyasn1.type import char
@@ -34,6 +32,18 @@ LOG = debug.registerLoggee(__name__, flags=debug.DEBUG_DECODER)
 noValue = base.noValue
 
 SubstrateUnderrunError = error.SubstrateUnderrunError
+
+# Maximum number of continuation octets (high-bit set) allowed per OID arc.
+# 20 octets allows up to 140-bit integers, supporting UUID-based OIDs
+MAX_OID_ARC_CONTINUATION_OCTETS = 20
+
+# Maximum number of octets in a long-form tag ID (20 octets = up to
+# 140-bit tag IDs, matching the OID arc limit)
+MAX_TAG_OCTETS = 20
+MAX_NESTING_DEPTH = 100
+
+# Maximum number of bytes in a BER length field (8 bytes = up to 2^64-1)
+MAX_LENGTH_OCTETS = 8
 
 
 class AbstractPayloadDecoder(object):
@@ -144,7 +154,7 @@ class IntegerPayloadDecoder(AbstractSimplePayloadDecoder):
                 yield chunk
 
         if chunk:
-            value = from_bytes(chunk, signed=True)
+            value = int.from_bytes(bytes(chunk), 'big', signed=True)
 
         else:
             value = 0
@@ -163,6 +173,44 @@ class BooleanPayloadDecoder(IntegerPayloadDecoder):
 class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
     protoComponent = univ.BitString(())
     supportConstructedForm = True
+
+    @staticmethod
+    def _appendFragment(assembled, component, bitLength):
+        trailingBits = component[0]
+        if trailingBits > 7:
+            raise error.PyAsn1Error(
+                'Trailing bits overflow %s' % trailingBits
+            )
+
+        payload = component[1:]
+        if not payload:
+            if trailingBits:
+                raise error.PyAsn1Error('Trailing bits overflow %s' % trailingBits)
+            return bitLength
+
+        if not trailingBits and not bitLength % 8:
+            assembled.extend(payload)
+            return bitLength + len(payload) * 8
+
+        for idx, byte in enumerate(payload):
+            significantBits = 8
+            if idx == len(payload) - 1:
+                significantBits -= trailingBits
+                byte >>= trailingBits
+
+            usedBits = bitLength % 8
+            if not usedBits:
+                assembled.append(byte << (8 - significantBits))
+            elif usedBits + significantBits <= 8:
+                assembled[-1] |= byte << (8 - usedBits - significantBits)
+            else:
+                remainingBits = usedBits + significantBits - 8
+                assembled[-1] |= byte >> remainingBits
+                assembled.append((byte << (8 - remainingBits)) & 0xff)
+
+            bitLength += significantBits
+
+        return bitLength
 
     def valueDecoder(self, substrate, asn1Spec,
                      tagSet=None, length=None, state=None,
@@ -220,7 +268,8 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
-        bitString = self.protoComponent.fromOctetString(null, internalFormat=True)
+        assembled = bytearray()
+        bitLength = 0
 
         current_position = substrate.tell()
 
@@ -231,16 +280,11 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
                 if isinstance(component, SubstrateUnderrunError):
                     yield component
 
-            trailingBits = oct2int(component[0])
-            if trailingBits > 7:
-                raise error.PyAsn1Error(
-                    'Trailing bits overflow %s' % trailingBits
-                )
+            bitLength = self._appendFragment(assembled, component, bitLength)
 
-            bitString = self.protoComponent.fromOctetString(
-                component[1:], internalFormat=True,
-                prepend=bitString, padding=trailingBits
-            )
+        bitString = self.protoComponent.fromOctetString(
+            assembled, internalFormat=True, padding=(-bitLength) % 8
+        )
 
         yield self._createComponent(asn1Spec, tagSet, bitString, **options)
 
@@ -260,7 +304,8 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
-        bitString = self.protoComponent.fromOctetString(null, internalFormat=True)
+        assembled = bytearray()
+        bitLength = 0
 
         while True:  # loop over fragments
 
@@ -277,16 +322,11 @@ class BitStringPayloadDecoder(AbstractSimplePayloadDecoder):
             if component is eoo.endOfOctets:
                 break
 
-            trailingBits = oct2int(component[0])
-            if trailingBits > 7:
-                raise error.PyAsn1Error(
-                    'Trailing bits overflow %s' % trailingBits
-                )
+            bitLength = self._appendFragment(assembled, component, bitLength)
 
-            bitString = self.protoComponent.fromOctetString(
-                component[1:], internalFormat=True,
-                prepend=bitString, padding=trailingBits
-            )
+        bitString = self.protoComponent.fromOctetString(
+            assembled, internalFormat=True, padding=(-bitLength) % 8
+        )
 
         yield self._createComponent(asn1Spec, tagSet, bitString, **options)
 
@@ -322,23 +362,20 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
         if LOG:
             LOG('assembling constructed serialization')
 
-        # All inner fragments are of the same type, treat them as octet string
-        substrateFun = self.substrateCollector
-
-        header = null
+        # Assemble the logical value of each fragment, including nested ones.
+        fragments = []
 
         original_position = substrate.tell()
         # head = popSubstream(substrate, length)
         while substrate.tell() - original_position < length:
             for component in decodeFun(
-                    substrate, self.protoComponent, substrateFun=substrateFun,
-                    **options):
+                    substrate, self.protoComponent, **options):
                 if isinstance(component, SubstrateUnderrunError):
                     yield component
 
-            header += component
+            fragments.append(bytes(component))
 
-        yield self._createComponent(asn1Spec, tagSet, header, **options)
+        yield self._createComponent(asn1Spec, tagSet, b''.join(fragments), **options)
 
     def indefLenValueDecoder(self, substrate, asn1Spec,
                              tagSet=None, length=None, state=None,
@@ -352,16 +389,13 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
 
             return
 
-        # All inner fragments are of the same type, treat them as octet string
-        substrateFun = self.substrateCollector
-
-        header = null
+        # Assemble the logical value of each fragment, including nested ones.
+        fragments = []
 
         while True:  # loop over fragments
 
             for component in decodeFun(
-                    substrate, self.protoComponent, substrateFun=substrateFun,
-                    allowEoo=True, **options):
+                    substrate, self.protoComponent, allowEoo=True, **options):
 
                 if isinstance(component, SubstrateUnderrunError):
                     yield component
@@ -372,9 +406,9 @@ class OctetStringPayloadDecoder(AbstractSimplePayloadDecoder):
             if component is eoo.endOfOctets:
                 break
 
-            header += component
+            fragments.append(bytes(component))
 
-        yield self._createComponent(asn1Spec, tagSet, header, **options)
+        yield self._createComponent(asn1Spec, tagSet, b''.join(fragments), **options)
 
 
 class NullPayloadDecoder(AbstractSimplePayloadDecoder):
@@ -417,29 +451,34 @@ class ObjectIdentifierPayloadDecoder(AbstractSimplePayloadDecoder):
         if not chunk:
             raise error.PyAsn1Error('Empty substrate')
 
-        chunk = octs2ints(chunk)
-
-        oid = ()
+        oid = []
         index = 0
         substrateLen = len(chunk)
         while index < substrateLen:
             subId = chunk[index]
             index += 1
             if subId < 128:
-                oid += (subId,)
+                oid.append(subId)
             elif subId > 128:
                 # Construct subid from a number of octets
                 nextSubId = subId
                 subId = 0
+                continuationOctetCount = 0
                 while nextSubId >= 128:
+                    continuationOctetCount += 1
+                    if continuationOctetCount > MAX_OID_ARC_CONTINUATION_OCTETS:
+                        raise error.PyAsn1Error(
+                            'OID arc exceeds maximum continuation octets limit (%d) '
+                            'at position %d' % (MAX_OID_ARC_CONTINUATION_OCTETS, index)
+                        )
                     subId = (subId << 7) + (nextSubId & 0x7F)
                     if index >= substrateLen:
                         raise error.SubstrateUnderrunError(
-                            'Short substrate for sub-OID past %s' % (oid,)
+                            'Short substrate for sub-OID past %s' % (tuple(oid),)
                         )
                     nextSubId = chunk[index]
                     index += 1
-                oid += ((subId << 7) + nextSubId,)
+                oid.append((subId << 7) + nextSubId)
             elif subId == 128:
                 # ASN.1 spec forbids leading zeros (0x80) in OID
                 # encoding, tolerating it opens a vulnerability. See
@@ -449,15 +488,17 @@ class ObjectIdentifierPayloadDecoder(AbstractSimplePayloadDecoder):
 
         # Decode two leading arcs
         if 0 <= oid[0] <= 39:
-            oid = (0,) + oid
+            oid.insert(0, 0)
         elif 40 <= oid[0] <= 79:
-            oid = (1, oid[0] - 40) + oid[1:]
+            oid[0] -= 40
+            oid.insert(0, 1)
         elif oid[0] >= 80:
-            oid = (2, oid[0] - 80) + oid[1:]
+            oid[0] -= 80
+            oid.insert(0, 2)
         else:
             raise error.PyAsn1Error('Malformed first OID octet: %s' % chunk[0])
 
-        yield self._createComponent(asn1Spec, tagSet, oid, **options)
+        yield self._createComponent(asn1Spec, tagSet, tuple(oid), **options)
 
 
 class RelativeOIDPayloadDecoder(AbstractSimplePayloadDecoder):
@@ -477,29 +518,34 @@ class RelativeOIDPayloadDecoder(AbstractSimplePayloadDecoder):
         if not chunk:
             raise error.PyAsn1Error('Empty substrate')
 
-        chunk = octs2ints(chunk)
-
-        reloid = ()
+        reloid = []
         index = 0
         substrateLen = len(chunk)
         while index < substrateLen:
             subId = chunk[index]
             index += 1
             if subId < 128:
-                reloid += (subId,)
+                reloid.append(subId)
             elif subId > 128:
                 # Construct subid from a number of octets
                 nextSubId = subId
                 subId = 0
+                continuationOctetCount = 0
                 while nextSubId >= 128:
+                    continuationOctetCount += 1
+                    if continuationOctetCount > MAX_OID_ARC_CONTINUATION_OCTETS:
+                        raise error.PyAsn1Error(
+                            'RELATIVE-OID arc exceeds maximum continuation octets limit (%d) '
+                            'at position %d' % (MAX_OID_ARC_CONTINUATION_OCTETS, index)
+                        )
                     subId = (subId << 7) + (nextSubId & 0x7F)
                     if index >= substrateLen:
                         raise error.SubstrateUnderrunError(
-                            'Short substrate for sub-OID past %s' % (reloid,)
+                            'Short substrate for sub-OID past %s' % (tuple(reloid),)
                         )
                     nextSubId = chunk[index]
                     index += 1
-                reloid += ((subId << 7) + nextSubId,)
+                reloid.append((subId << 7) + nextSubId)
             elif subId == 128:
                 # ASN.1 spec forbids leading zeros (0x80) in OID
                 # encoding, tolerating it opens a vulnerability. See
@@ -507,7 +553,7 @@ class RelativeOIDPayloadDecoder(AbstractSimplePayloadDecoder):
                 # page 7
                 raise error.PyAsn1Error('Invalid octet 0x80 in RELATIVE-OID encoding')
 
-        yield self._createComponent(asn1Spec, tagSet, reloid, **options)
+        yield self._createComponent(asn1Spec, tagSet, tuple(reloid), **options)
 
 
 class RealPayloadDecoder(AbstractSimplePayloadDecoder):
@@ -528,7 +574,7 @@ class RealPayloadDecoder(AbstractSimplePayloadDecoder):
             yield self._createComponent(asn1Spec, tagSet, 0.0, **options)
             return
 
-        fo = oct2int(chunk[0])
+        fo = chunk[0]
         chunk = chunk[1:]
         if fo & 0x80:  # binary encoding
             if not chunk:
@@ -540,7 +586,7 @@ class RealPayloadDecoder(AbstractSimplePayloadDecoder):
             n = (fo & 0x03) + 1
 
             if n == 4:
-                n = oct2int(chunk[0])
+                n = chunk[0]
                 chunk = chunk[1:]
 
             eo, chunk = chunk[:n], chunk[n:]
@@ -548,11 +594,11 @@ class RealPayloadDecoder(AbstractSimplePayloadDecoder):
             if not eo or not chunk:
                 raise error.PyAsn1Error('Real exponent screwed')
 
-            e = oct2int(eo[0]) & 0x80 and -1 or 0
+            e = eo[0] & 0x80 and -1 or 0
 
             while eo:  # exponent
                 e <<= 8
-                e |= oct2int(eo[0])
+                e |= eo[0]
                 eo = eo[1:]
 
             b = fo >> 4 & 0x03  # base bits
@@ -565,12 +611,7 @@ class RealPayloadDecoder(AbstractSimplePayloadDecoder):
 
             elif b == 2:  # encbase = 16
                 e *= 4
-            p = 0
-
-            while chunk:  # value
-                p <<= 8
-                p |= oct2int(chunk[0])
-                chunk = chunk[1:]
+            p = int.from_bytes(bytes(chunk), 'big')
 
             if fo & 0x40:  # sign bit
                 p = -p
@@ -629,10 +670,10 @@ class ConstructedPayloadDecoderBase(AbstractConstructedPayloadDecoder):
     protoSequenceComponent = None
 
     def _getComponentTagMap(self, asn1Object, idx):
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _getComponentPositionByType(self, asn1Object, tagSet, idx):
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def _decodeComponentsSchemaless(
             self, substrate, tagSet=None, decodeFun=None,
@@ -654,7 +695,10 @@ class ConstructedPayloadDecoderBase(AbstractConstructedPayloadDecoder):
                 break
 
             components.append(component)
-            componentTypes.add(component.tagSet)
+            # Two distinct types settle the choice; keep the set bounded
+            # to avoid quadratic comparisons for colliding tag hashes.
+            if len(componentTypes) < 2:
+                componentTypes.add(component.tagSet)
 
             # Now we have to guess is it SEQUENCE/SET or SEQUENCE OF/SET OF
             # The heuristics is:
@@ -880,7 +924,8 @@ class ConstructedPayloadDecoderBase(AbstractConstructedPayloadDecoder):
             else:
                 inconsistency = asn1Object.isInconsistent
                 if inconsistency:
-                    raise inconsistency
+                    raise error.PyAsn1Error(
+                        f"ASN.1 object {asn1Object.__class__.__name__} is inconsistent")
 
         else:
             componentType = asn1Spec.componentType
@@ -1105,7 +1150,8 @@ class ConstructedPayloadDecoderBase(AbstractConstructedPayloadDecoder):
                 else:
                     inconsistency = asn1Object.isInconsistent
                     if inconsistency:
-                        raise inconsistency
+                        raise error.PyAsn1Error(
+                            f"ASN.1 object {asn1Object.__class__.__name__} is inconsistent")
 
         else:
             componentType = asn1Spec.componentType
@@ -1345,7 +1391,7 @@ class AnyPayloadDecoder(AbstractSimplePayloadDecoder):
 
         if isTagged:
             # tagged Any type -- consume header substrate
-            chunk = null
+            chunk = b''
 
             if LOG:
                 LOG('decoding as tagged ANY')
@@ -1382,6 +1428,8 @@ class AnyPayloadDecoder(AbstractSimplePayloadDecoder):
         # All inner fragments are of the same type, treat them as octet string
         substrateFun = self.substrateCollector
 
+        fragments = [chunk]
+
         while True:  # loop over fragments
 
             for component in decodeFun(
@@ -1397,7 +1445,9 @@ class AnyPayloadDecoder(AbstractSimplePayloadDecoder):
             if component is eoo.endOfOctets:
                 break
 
-            chunk += component
+            fragments.append(component)
+
+        chunk = b''.join(fragments)
 
         if substrateFun:
             yield chunk  # TODO: Weird
@@ -1505,10 +1555,6 @@ TYPE_MAP = {
     univ.Any.typeId: AnyPayloadDecoder()
 }
 
-# deprecated aliases, https://github.com/pyasn1/pyasn1/issues/9
-tagMap = TAG_MAP
-typeMap = TYPE_MAP
-
 # Put in non-ambiguous types for faster codec lookup
 for typeDecoder in TAG_MAP.values():
     if typeDecoder.protoComponent is not None:
@@ -1529,7 +1575,7 @@ for typeDecoder in TAG_MAP.values():
  stStop) = [x for x in range(10)]
 
 
-EOO_SENTINEL = ints2octs((0, 0))
+EOO_SENTINEL = bytes((0, 0))
 
 
 class SingleItemDecoder(object):
@@ -1554,6 +1600,15 @@ class SingleItemDecoder(object):
                  tagSet=None, length=None, state=stDecodeTag,
                  decodeFun=None, substrateFun=None,
                  **options):
+
+        _nestingLevel = options.get('_nestingLevel', 0)
+
+        if _nestingLevel > MAX_NESTING_DEPTH:
+            raise error.PyAsn1Error(
+                'ASN.1 structure nesting depth exceeds limit (%d)' % MAX_NESTING_DEPTH
+            )
+
+        options['_nestingLevel'] = _nestingLevel + 1
 
         allowEoo = options.pop('allowEoo', False)
 
@@ -1610,7 +1665,7 @@ class SingleItemDecoder(object):
 
                     if tagId == 0x1F:
                         isShortTag = False
-                        lengthOctetIdx = 0
+                        tagOctetCount = 0
                         tagId = 0
 
                         while True:
@@ -1624,7 +1679,12 @@ class SingleItemDecoder(object):
                                 )
 
                             integerTag = ord(integerByte)
-                            lengthOctetIdx += 1
+                            tagOctetCount += 1
+                            if tagOctetCount > MAX_TAG_OCTETS:
+                                raise error.PyAsn1Error(
+                                    'Tag ID octet count exceeds limit (%d)' % (
+                                        MAX_TAG_OCTETS,)
+                                )
                             tagId <<= 7
                             tagId |= (integerTag & 0x7F)
 
@@ -1672,13 +1732,18 @@ class SingleItemDecoder(object):
 
                 elif firstOctet > 128:
                     size = firstOctet & 0x7F
+
+                    if size > MAX_LENGTH_OCTETS:
+                        raise error.PyAsn1Error(
+                            'BER length field size %d exceeds limit (%d)' % (
+                                size, MAX_LENGTH_OCTETS)
+                        )
+
                     # encoded in size bytes
                     for encodedLength in readFromStream(substrate, size, options):
                         if isinstance(encodedLength, SubstrateUnderrunError):
                             yield encodedLength
                     encodedLength = list(encodedLength)
-                    # missing check on maximum size, which shouldn't be a
-                    # problem, we can handle more than is possible
                     if len(encodedLength) != size:
                         raise error.SubstrateUnderrunError(
                             '%s<%s at %s' % (size, len(encodedLength), tagSet)
@@ -1687,7 +1752,7 @@ class SingleItemDecoder(object):
                     length = 0
                     for lengthOctet in encodedLength:
                         length <<= 8
-                        length |= oct2int(lengthOctet)
+                        length |= lengthOctet
                     size += 1
 
                 else:  # 128 means indefinite
@@ -1923,7 +1988,7 @@ class StreamingDecoder(object):
         :py:class:`~pyasn1.error.SubstrateUnderrunError` object indicating
         insufficient BER/CER/DER serialization on input to fully recover ASN.1
         objects from it.
-        
+
         In the latter case the caller is advised to ensure some more data in
         the input stream, then call the iterator again. The decoder will resume
         the decoding process using the newly arrived data.
@@ -2005,14 +2070,14 @@ class Decoder(object):
     def __call__(cls, substrate, asn1Spec=None, **options):
         """Turns BER/CER/DER octet stream into an ASN.1 object.
 
-        Takes BER/CER/DER octet-stream in form of :py:class:`bytes` (Python 3)
-        or :py:class:`str` (Python 2) and decode it into an ASN.1 object
+        Takes BER/CER/DER octet-stream in form of :py:class:`bytes`
+        and decode it into an ASN.1 object
         (e.g. :py:class:`~pyasn1.type.base.PyAsn1Item` derivative) which
         may be a scalar or an arbitrary nested structure.
 
         Parameters
         ----------
-        substrate: :py:class:`bytes` (Python 3) or :py:class:`str` (Python 2)
+        substrate: :py:class:`bytes`
             BER/CER/DER octet-stream to parse
 
         Keyword Args
@@ -2095,9 +2160,8 @@ class Decoder(object):
                 """
                 try:
                     substrate_gen = origSubstrateFun(asn1Object, substrate, length, options)
-                except TypeError:
-                    _type, _value, traceback = sys.exc_info()
-                    if traceback.tb_next:
+                except TypeError as _value:
+                    if _value.__traceback__.tb_next:
                         # Traceback depth > 1 means TypeError from inside user provided function
                         raise
                     # invariant maintained at Decoder.__call__ entry
@@ -2119,7 +2183,7 @@ class Decoder(object):
                 tail = next(readFromStream(substrate))
 
             except error.EndOfStreamError:
-                tail = null
+                tail = b''
 
             return asn1Object, tail
 
@@ -2142,7 +2206,7 @@ class Decoder(object):
 #:
 #: Parameters
 #: ----------
-#: substrate: :py:class:`bytes` (Python 3) or :py:class:`str` (Python 2)
+#: substrate: :py:class:`bytes`
 #:     BER octet-stream
 #:
 #: Keyword Args
@@ -2190,3 +2254,9 @@ class Decoder(object):
 #:     1 2 3
 #:
 decode = Decoder()
+
+def __getattr__(attr: str):
+    if newAttr := {"tagMap": "TAG_MAP", "typeMap": "TYPE_MAP"}.get(attr):
+        warnings.warn(f"{attr} is deprecated. Please use {newAttr} instead.", DeprecationWarning, stacklevel=2)
+        return globals()[newAttr]
+    raise AttributeError(attr)
