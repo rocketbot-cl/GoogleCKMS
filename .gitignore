@@ -1,0 +1,7 @@
+# Cache de Python
+__pycache__/
+*.pyc
+
+# Credenciales de Google generadas por el modulo
+/token.json
+/*_token.json
